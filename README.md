@@ -1,56 +1,78 @@
----
-title: English Voice & Music Studio
-emoji: 🎙️
-colorFrom: blue
-colorTo: purple
-sdk: gradio
-sdk_version: 5.29.0
-app_file: app.py
-pinned: false
----
+# Local English Voice Cloner
 
-# English Voice & Music Studio
+A self-hosted English voice-cloning app. It does not use a Hugging Face Space, Gradio Client, Hugging Face Inference API, Transformers model download, or Hugging Face Hub model files.
 
-A cloud-ready Gradio app for:
-- English voice cloning from an audio sample, only when you own the voice or have explicit permission.
-- Long-form speech generation from up to 50,000 characters, split into manageable chunks and joined into one WAV file.
-- Prompt-based original instrumental music generation using MusicGen.
+## How it works
 
-## Important limitations
-- Voice cloning must only be used with your own voice or a speaker's explicit, informed permission. Do not impersonate people or use generated audio deceptively.
-- Music generation is prompt-based. This project does **not** copy, reproduce, or clone a copyrighted song or imitate a named living artist. Use prompts describing broad musical attributes instead.
-- 50,000 characters is an input ceiling, not a guarantee of a 55-minute output. Actual duration depends on text length, speaking rate, pauses, model behavior, and available GPU memory.
-- Long generation can take a substantial amount of time. A GPU-backed Hugging Face Space is strongly recommended.
+- Voice cloning: OpenVoice V2.
+- Base English speech: MeloTTS.
+- OpenVoice checkpoint files: downloaded from MyShell public S3 storage.
+- MeloTTS English config/checkpoint: MeloTTS is initialized with use_hf=False, so it downloads from MyShell's direct S3 mirror.
+- Interface: Gradio on your own computer or server.
+- Text limit: up to 50,000 characters per request, generated in chunks and joined into one WAV file.
+- Base accents: Default, US, British, Indian and Australian. The reference recording supplies the cloned tone colour.
 
-## Run locally
+OpenVoice V1/V2 and MeloTTS publish MIT licences. Read and retain their upstream licence notices:
+- https://github.com/myshell-ai/OpenVoice
+- https://github.com/myshell-ai/MeloTTS
 
-Python 3.10 is recommended.
+The OpenVoice converter adds its built-in @MyShell watermark to the generated audio.
 
-```bash
-pip install -r requirements.txt
-python app.py
-```
+## Run on Windows
 
-Set `COQUI_TOS_AGREED=1` before launching if you accept the Coqui model terms:
-```bash
-# Linux/macOS
-export COQUI_TOS_AGREED=1
-python app.py
-```
+Use 64-bit Python 3.10. Open PowerShell in the repository folder.
 
-## Cloud deployment
+1. Create and activate a virtual environment:
 
-1. Create a Hugging Face Space using the Gradio SDK.
-2. Choose a GPU hardware tier (T4 or better recommended; larger GPU helps with long jobs).
-3. Upload these files or connect this repository.
-4. Add Space secret `COQUI_TOS_AGREED=1`.
-5. Launch the Space and wait for the models to download on first startup.
+    py -3.10 -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install --upgrade pip
 
-Model downloads are large and first launch may take several minutes. Keep generated audio private and delete files you no longer need.
+2. Install PyTorch and torchaudio 2.2.2.
 
-## Models
-- Voice: Coqui XTTS-v2 (English supported; model license/terms apply).
-- Music: MusicGen-small via Hugging Face Transformers (prompt-to-music, instrumental output).
+For CPU-only use:
 
-## Current scope
-English-only UI and speech workflow. This is an initial working scaffold; production deployment should add authentication, per-user quotas, durable job storage, rate limits, and a privacy-aware file retention policy.
+    pip install torch==2.2.2 torchaudio==2.2.2
+
+For an NVIDIA GPU, use the matching official PyTorch CUDA wheel command for the 2.2.2 release from:
+https://pytorch.org/get-started/previous-versions/
+
+3. Install the remaining app dependencies:
+
+    pip install -r requirements.txt
+
+4. Start the app:
+
+    python app.py
+
+The browser opens at http://127.0.0.1:7860. Generated WAV files are saved in the generated_audio folder.
+
+## Run on Linux
+
+Use Python 3.10 and install system packages for audio support. On Ubuntu/Debian, install ffmpeg, libsndfile1, git and build-essential.
+
+    python3.10 -m venv .venv
+    source .venv/bin/activate
+    pip install --upgrade pip
+
+Install PyTorch 2.2.2 and torchaudio 2.2.2 for the chosen CPU/CUDA setup, then run:
+
+    pip install -r requirements.txt
+    python app.py
+
+## First launch
+
+The first generation downloads the OpenVoice V2 checkpoint archive from MyShell public S3 storage and the English MeloTTS checkpoint/config from MyShell's direct S3 mirror. The download is large; keep a stable internet connection and several GB of free disk space. The app stores model files locally in checkpoints_v2 and the MeloTTS cache. Later generations reuse them.
+
+The app sets HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1, and explicitly initializes MeloTTS with use_hf=False. It does not call a Hugging Face Space or model endpoint.
+
+## Hardware and limits
+
+- An NVIDIA GPU is recommended for long scripts. CPU mode is supported, but long requests can take much longer.
+- 50,000 characters is an input ceiling, not a guarantee of 55 minutes. Duration depends on the script, punctuation, speed and model output.
+- Long scripts can take a substantial amount of time and require RAM and disk space.
+- This version runs locally. To make it available online without Hugging Face, deploy it to your own GPU VPS/cloud server and configure authentication, quotas and access controls. Do not expose an unauthenticated public server.
+
+## Responsible use
+
+Only upload your own reference voice or recordings for which you have explicit, informed permission. Do not impersonate anyone or create deceptive audio.
