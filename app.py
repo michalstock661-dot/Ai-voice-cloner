@@ -104,34 +104,33 @@ def ensure_checkpoints(progress):
         raise RuntimeError("The downloaded archive did not contain checkpoints_v2/converter/config.json.")
 
 
-def load_models(progress):
+def load_models(progress, need_converter=False):
     global converter, melo, torch_module, device
-    if converter is not None and melo is not None:
+    if melo is not None and (not need_converter or converter is not None):
         return
     import torch
     from melo.api import TTS
-    from openvoice.api import ToneColorConverter
 
     torch_module = torch
     device = "cpu"
-    # Intel Iris Xe is an integrated GPU and is not a CUDA device.
-    # Limit CPU threads to leave RAM/CPU headroom for Windows and the UI.
-    torch.set_num_threads(2)
+    # Conservative CPU settings for an 8 GB laptop with only 2 GB currently free.
+    torch.set_num_threads(1)
     try:
         torch.set_num_interop_threads(1)
     except RuntimeError:
         pass
-    ensure_checkpoints(progress)
-    progress(0.34, desc=f"Loading OpenVoice V2 on {device}")
-    converter_dir = CHECKPOINTS / "converter"
-    converter = ToneColorConverter(str(converter_dir / "config.json"), device=device)
-    converter.load_ckpt(str(converter_dir / "checkpoint.pth"))
-    progress(0.56, desc="Loading English MeloTTS base voice from MyShell S3")
-    melo = TTS(language="EN", device=device, use_hf=False)
-    # MeloTTS normally loads bert-base-uncased through the Hugging Face Hub.
-    # Disable that optional contextual feature so this build does not need Hub access.
-    # The trade-off can be a small reduction in pronunciation/prosody quality.
-    melo.hps.data.disable_bert = True
+    if melo is None:
+        progress(0.10, desc="Loading English MeloTTS base voice (CPU)")
+        melo = TTS(language="EN", device=device, use_hf=False)
+        melo.hps.data.disable_bert = True
+    # Load the additional OpenVoice converter only for voice cloning.
+    if need_converter and converter is None:
+        from openvoice.api import ToneColorConverter
+        ensure_checkpoints(progress)
+        progress(0.42, desc="Loading OpenVoice voice-conversion model")
+        converter_dir = CHECKPOINTS / "converter"
+        converter = ToneColorConverter(str(converter_dir / "config.json"), device=device)
+        converter.load_ckpt(str(converter_dir / "checkpoint.pth"))
 
 
 def load_source_embedding(speaker):
@@ -168,23 +167,25 @@ def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.P
 
     try:
         with lock:
-            progress(0.02, desc="Preparing local voice-cloning models")
-            load_models(progress)
+            progress(0.02, desc="Preparing local CPU speech model")
+            load_models(progress, need_converter=cloning)
             speaker_ids = melo.hps.data.spk2id
             if speaker not in speaker_ids:
                 raise RuntimeError(f"English base accent {speaker} is unavailable.")
 
-            progress(0.62, desc="Analyzing reference voice")
-            from openvoice import se_extractor
-            target_embedding, reference_cache_key = se_extractor.get_se(
-                reference_audio, converter,
-                target_dir=str(ROOT / "processed"), vad=True
-            )
-            # The target embedding is in memory now; remove temporary VAD WAVs/cache.
-            reference_cache_dir = ROOT / "processed" / reference_cache_key
-            if reference_cache_dir.is_dir():
-                shutil.rmtree(reference_cache_dir, ignore_errors=True)
-            source_embedding = load_source_embedding(speaker)
+            target_embedding = None
+            source_embedding = None
+            if cloning:
+                progress(0.48, desc="Analyzing reference voice")
+                from openvoice import se_extractor
+                target_embedding, reference_cache_key = se_extractor.get_se(
+                    reference_audio, converter,
+                    target_dir=str(ROOT / "processed"), vad=True
+                )
+                reference_cache_dir = ROOT / "processed" / reference_cache_key
+                if reference_cache_dir.is_dir():
+                    shutil.rmtree(reference_cache_dir, ignore_errors=True)
+                source_embedding = load_source_embedding(speaker)
 
             with tempfile.TemporaryDirectory(prefix="voice_clone_") as temp:
                 temp_dir = Path(temp)
@@ -198,14 +199,18 @@ def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.P
                             chunk, speaker_ids[speaker], str(base_file),
                             speed=float(speed), quiet=True
                         )
-                        converter.convert(
-                            audio_src_path=str(base_file),
-                            src_se=source_embedding,
-                            tgt_se=target_embedding,
-                            output_path=str(converted_file),
-                            message="@MyShell",
-                        )
-                    audio, current_rate = sf.read(converted_file, dtype="float32")
+                        if cloning:
+                            converter.convert(
+                                audio_src_path=str(base_file),
+                                src_se=source_embedding,
+                                tgt_se=target_embedding,
+                                output_path=str(converted_file),
+                                message="@MyShell",
+                            )
+                            audio_file = converted_file
+                        else:
+                            audio_file = base_file
+                    audio, current_rate = sf.read(audio_file, dtype="float32")
                     if audio.ndim > 1:
                         audio = np.mean(audio, axis=1)
                     if writer is None:
@@ -229,7 +234,7 @@ def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.P
         minutes = sf.info(final_path).duration / 60
         return str(final_path), (
             f"Complete: {len(text):,} characters, {len(chunks)} chunks, "
-            f"{minutes:.1f} minutes. Device: {device}."
+            f"{minutes:.1f} minutes. Mode: {'voice cloning' if cloning else 'standard TTS'}. Device: {device}."
         )
     except Exception as exc:
         if writer is not None:
@@ -243,21 +248,27 @@ def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.P
 with gr.Blocks(title="Local English Voice Cloner", theme=gr.themes.Soft()) as demo:
     gr.Markdown(
         "# Local English Voice Cloner\n"
-        "Clone an authorized English voice on your own computer in low-memory CPU mode. "
-        "Optimized for an 8 GB RAM Intel Iris Xe laptop; the Iris Xe is not used for CUDA inference."
+        "Run English text-to-speech or clone an authorized voice locally in CPU mode. "
+        "Designed for an 8 GB RAM Intel Iris Xe laptop; Iris Xe is not used for CUDA inference."
     )
     gr.Markdown(
-        "8 GB RAM profile: 2 CPU threads, 200-character chunks and cleanup after every chunk. "
-        "The first run downloads OpenVoice V2 checkpoints and the English base voice "
-        "directly from MyShell S3; later generations reuse the cached files."
+        "Low-memory profile: one CPU thread, 200-character chunks and cleanup after each chunk. "
+        "Standard TTS loads only MeloTTS. Voice Cloning additionally loads OpenVoice and needs more RAM. "
+        "The first run downloads model files directly from MyShell; later runs reuse cached files. "
+        "With only 2 GB free RAM, begin with a very short test and close other applications."
     )
     script = gr.Textbox(
         label="English script (up to 50,000 characters; start with 300–500)", lines=14, max_lines=24,
         max_length=MAX_CHARS, placeholder="Paste your English narration here..."
     )
+    mode = gr.Radio(
+        ["Standard TTS", "Voice Cloning"], value="Standard TTS",
+        label="Generation mode",
+        info="Standard TTS uses less memory. Voice Cloning loads an additional model."
+    )
     reference = gr.Audio(
-        label="Reference voice recording (ideally 5–15 seconds, clean audio)", type="filepath",
-        sources=["upload", "microphone"]
+        label="Reference voice recording (required only for Voice Cloning; 5–15 seconds)",
+        type="filepath", sources=["upload", "microphone"]
     )
     with gr.Row():
         speaker = gr.Dropdown(
@@ -268,17 +279,17 @@ with gr.Blocks(title="Local English Voice Cloner", theme=gr.themes.Soft()) as de
     consent = gr.Checkbox(
         label="I own this voice or have the speaker's explicit, informed permission to clone it."
     )
-    button = gr.Button("Generate cloned English voice", variant="primary")
+    button = gr.Button("Generate English audio", variant="primary")
     result = gr.Audio(label="Generated narration", type="filepath")
     status = gr.Textbox(label="Status", interactive=False)
     button.click(
         generate_voice,
-        inputs=[script, reference, speaker, speed, consent],
+        inputs=[mode, script, reference, speaker, speed, consent],
         outputs=[result, status]
     )
     gr.Markdown(
-        "Generated WAV files are saved in generated_audio. The OpenVoice converter "
-        "adds its built-in @MyShell watermark. Only clone voices with permission."
+        "Generated WAV files are saved in generated_audio. OpenVoice adds its built-in @MyShell watermark "
+        "to cloned audio. Only clone voices with permission. Standard TTS does not require a reference recording."
     )
 
 
