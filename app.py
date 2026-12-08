@@ -145,16 +145,17 @@ def load_source_embedding(speaker):
     return source_embeddings[speaker]
 
 
-def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.Progress()):
+def generate_voice(mode, text, reference_audio, speaker, speed, consent, progress=gr.Progress()):
     text = (text or "").strip()
-    if not consent:
-        raise gr.Error("Confirm you own this voice or have the speaker's explicit permission.")
     if not text:
         raise gr.Error("Please enter English text.")
     if len(text) > MAX_CHARS:
         raise gr.Error(f"Maximum script length is {MAX_CHARS:,} characters.")
-    if not reference_audio:
-        raise gr.Error("Please upload a clean reference voice recording.")
+    cloning = mode == "Voice Cloning"
+    if cloning and not consent:
+        raise gr.Error("Confirm you own this voice or have the speaker's explicit, informed permission.")
+    if cloning and not reference_audio:
+        raise gr.Error("Upload a clean reference voice recording for voice cloning.")
     allowed = {"EN-Default", "EN-US", "EN-BR", "EN_INDIA", "EN-AU"}
     if speaker not in allowed:
         raise gr.Error("Choose one of the available English accents.")
