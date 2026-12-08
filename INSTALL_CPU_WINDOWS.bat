@@ -2,6 +2,15 @@
 setlocal
 cd /d "%~dp0"
 
+echo Checking for Git...
+where git >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: Git for Windows is required to install the two source projects.
+    echo Download: https://git-scm.com/download/win
+    pause
+    exit /b 1
+)
+
 echo Checking for Python 3.10...
 py -3.10 --version >nul 2>&1
 if errorlevel 1 (
