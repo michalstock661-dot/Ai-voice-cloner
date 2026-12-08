@@ -42,7 +42,7 @@ Then install the app dependencies and the two source packages without their lega
 
 The first generation downloads OpenVoice V2 checkpoints from MyShell public S3 storage and the English MeloTTS checkpoint/config from MyShell's direct S3 mirror. These downloads are large; keep a stable internet connection and several GB of free disk space. The app caches files locally. Later requests reuse those files.
 
-It sets HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1 and loads MeloTTS with use_hf=False. It does not request voice generation from Hugging Face. Internet is still needed on first setup for Python packages, model files and the pronunciation dictionary.
+It sets HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1, loads MeloTTS with use_hf=False, and disables MeloTTS's optional BERT context feature. This avoids the bert-base-uncased Hub download; the trade-off can be a small reduction in pronunciation/prosody quality. It does not request voice generation from Hugging Face. Internet is still needed on first setup for Python packages, model files and the pronunciation dictionary.
 
 ## Intel Iris Xe / CPU limits
 
