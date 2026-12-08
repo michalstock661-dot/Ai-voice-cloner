@@ -123,6 +123,10 @@ def load_models(progress):
     converter.load_ckpt(str(converter_dir / "checkpoint.pth"))
     progress(0.56, desc="Loading English MeloTTS base voice from MyShell S3")
     melo = TTS(language="EN", device=device, use_hf=False)
+    # MeloTTS normally loads bert-base-uncased through the Hugging Face Hub.
+    # Disable that optional contextual feature so this build does not need Hub access.
+    # The trade-off can be a small reduction in pronunciation/prosody quality.
+    melo.hps.data.disable_bert = True
 
 
 def load_source_embedding(speaker):
