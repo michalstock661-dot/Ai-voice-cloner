@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+set PIP_NO_CACHE_DIR=1
 
 echo Checking for Git...
 where git >nul 2>&1
