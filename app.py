@@ -4,11 +4,16 @@ import os
 # MeloTTS below is explicitly initialized with use_hf=False (MyShell S3).
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-os.environ.setdefault("OMP_NUM_THREADS", "4")
-os.environ.setdefault("MKL_NUM_THREADS", "4")
+os.environ["OMP_NUM_THREADS"] = "2"
+os.environ["MKL_NUM_THREADS"] = "2"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
+import gc
 import re
+import shutil
 import tempfile
 import threading
 import traceback
@@ -26,7 +31,7 @@ CHECKPOINTS = ROOT / "checkpoints_v2"
 OUTPUTS = ROOT / "generated_audio"
 CHECKPOINT_URL = "https://myshell-public-repo-host.s3.amazonaws.com/openvoice/checkpoints_v2_0417.zip"
 MAX_CHARS = 50_000
-CHUNK_SIZE = 380
+CHUNK_SIZE = 200  # Conservative chunk size for an 8 GB Windows laptop.
 
 lock = threading.Lock()
 converter = None
@@ -111,7 +116,7 @@ def load_models(progress):
     device = "cpu"
     # Intel Iris Xe is an integrated GPU and is not a CUDA device.
     # Limit CPU threads to leave RAM/CPU headroom for Windows and the UI.
-    torch.set_num_threads(max(1, min(4, (os.cpu_count() or 2) - 1)))
+    torch.set_num_threads(2)
     try:
         torch.set_num_interop_threads(1)
     except RuntimeError:
@@ -171,10 +176,14 @@ def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.P
 
             progress(0.62, desc="Analyzing reference voice")
             from openvoice import se_extractor
-            target_embedding, _ = se_extractor.get_se(
+            target_embedding, reference_cache_key = se_extractor.get_se(
                 reference_audio, converter,
                 target_dir=str(ROOT / "processed"), vad=True
             )
+            # The target embedding is in memory now; remove temporary VAD WAVs/cache.
+            reference_cache_dir = ROOT / "processed" / reference_cache_key
+            if reference_cache_dir.is_dir():
+                shutil.rmtree(reference_cache_dir, ignore_errors=True)
             source_embedding = load_source_embedding(speaker)
 
             with tempfile.TemporaryDirectory(prefix="voice_clone_") as temp:
@@ -184,17 +193,18 @@ def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.P
                              desc=f"Generating chunk {index + 1}/{len(chunks)}")
                     base_file = temp_dir / f"base_{index:04d}.wav"
                     converted_file = temp_dir / f"converted_{index:04d}.wav"
-                    melo.tts_to_file(
-                        chunk, speaker_ids[speaker], str(base_file),
-                        speed=float(speed), quiet=True
-                    )
-                    converter.convert(
-                        audio_src_path=str(base_file),
-                        src_se=source_embedding,
-                        tgt_se=target_embedding,
-                        output_path=str(converted_file),
-                        message="@MyShell",
-                    )
+                    with torch_module.inference_mode():
+                        melo.tts_to_file(
+                            chunk, speaker_ids[speaker], str(base_file),
+                            speed=float(speed), quiet=True
+                        )
+                        converter.convert(
+                            audio_src_path=str(base_file),
+                            src_se=source_embedding,
+                            tgt_se=target_embedding,
+                            output_path=str(converted_file),
+                            message="@MyShell",
+                        )
                     audio, current_rate = sf.read(converted_file, dtype="float32")
                     if audio.ndim > 1:
                         audio = np.mean(audio, axis=1)
@@ -209,6 +219,9 @@ def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.P
                     writer.write(audio)
                     if index < len(chunks) - 1:
                         writer.write(np.zeros(int(rate * 0.18), dtype=np.float32))
+                    # Free each temporary chunk before moving to the next one.
+                    del audio, base_file, converted_file
+                    gc.collect()
 
         if writer is not None:
             writer.close()
@@ -230,19 +243,20 @@ def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.P
 with gr.Blocks(title="Local English Voice Cloner", theme=gr.themes.Soft()) as demo:
     gr.Markdown(
         "# Local English Voice Cloner\n"
-        "Clone an authorized English voice on your own computer or GPU server. "
-        "No Hugging Face Space, Client, Inference API, or Hub model download is used."
+        "Clone an authorized English voice on your own computer in low-memory CPU mode. "
+        "Optimized for an 8 GB RAM Intel Iris Xe laptop; the Iris Xe is not used for CUDA inference."
     )
     gr.Markdown(
+        "8 GB RAM profile: 2 CPU threads, 200-character chunks and cleanup after every chunk. "
         "The first run downloads OpenVoice V2 checkpoints and the English base voice "
-        "directly from MyShell S3. Later generations reuse the locally cached files."
+        "directly from MyShell S3; later generations reuse the cached files."
     )
     script = gr.Textbox(
-        label="English script (up to 50,000 characters)", lines=14, max_lines=24,
+        label="English script (up to 50,000 characters; start with 300–500)", lines=14, max_lines=24,
         max_length=MAX_CHARS, placeholder="Paste your English narration here..."
     )
     reference = gr.Audio(
-        label="Reference voice recording", type="filepath",
+        label="Reference voice recording (ideally 5–15 seconds, clean audio)", type="filepath",
         sources=["upload", "microphone"]
     )
     with gr.Row():
