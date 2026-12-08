@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+openvoice_v2_checkpoints.zip
+checkpoints_v2/
+generated_audio/
+processed/
