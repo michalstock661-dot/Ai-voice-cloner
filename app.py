@@ -1,166 +1,262 @@
 import os
+
+# Prevent model code from trying Hugging Face Hub / Transformers downloads.
+# MeloTTS below is explicitly initialized with use_hf=False (MyShell S3).
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+import re
 import tempfile
+import threading
 import traceback
+import urllib.request
+import uuid
+import zipfile
 from pathlib import Path
 
 import gradio as gr
 import numpy as np
 import soundfile as sf
-from gradio_client import Client
 
+ROOT = Path(__file__).resolve().parent
+CHECKPOINTS = ROOT / "checkpoints_v2"
+OUTPUTS = ROOT / "generated_audio"
+CHECKPOINT_URL = "https://myshell-public-repo-host.s3.amazonaws.com/openvoice/checkpoints_v2_0417.zip"
 MAX_CHARS = 50_000
-VOICE_API = "https://kikirilkov-voice-cloning.hf.space/"
-MUSIC_MODEL = "facebook/musicgen-small"
+CHUNK_SIZE = 380
 
-_music = None
-_music_processor = None
+lock = threading.Lock()
+converter = None
+melo = None
+torch_module = None
+device = None
+source_embeddings = {}
 
 
-def clone_speech(text, reference_audio, consent, progress=gr.Progress()):
+def split_text(text, limit=CHUNK_SIZE):
+    text = re.sub(r"\s+", " ", (text or "")).strip()
+    if not text:
+        raise gr.Error("Please enter English text.")
+    if len(text) > MAX_CHARS:
+        raise gr.Error(f"Maximum script length is {MAX_CHARS:,} characters.")
+    chunks = []
+    remaining = text
+    marks = (". ", "? ", "! ", "; ", ": ", ", ")
+    while len(remaining) > limit:
+        cut = max(remaining.rfind(mark, 0, limit) for mark in marks)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        cut = limit if cut <= 0 else cut + 1
+        part = remaining[:cut].strip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[cut:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def ensure_checkpoints(progress):
+    if (CHECKPOINTS / "converter" / "config.json").is_file():
+        return
+    CHECKPOINTS.mkdir(parents=True, exist_ok=True)
+    archive_path = ROOT / "openvoice_v2_checkpoints.zip"
+    progress(0.04, desc="Downloading OpenVoice V2 checkpoints from MyShell")
+    try:
+        request = urllib.request.Request(
+            CHECKPOINT_URL, headers={"User-Agent": "LocalEnglishVoiceCloner/1.0"}
+        )
+        with urllib.request.urlopen(request, timeout=90) as response:
+            total = int(response.headers.get("Content-Length", "0") or 0)
+            downloaded = 0
+            with open(archive_path, "wb") as output:
+                while True:
+                    block = response.read(1024 * 1024)
+                    if not block:
+                        break
+                    output.write(block)
+                    downloaded += len(block)
+                    if total:
+                        progress(0.04 + 0.22 * min(downloaded / total, 1.0),
+                                 desc="Downloading OpenVoice checkpoints")
+        progress(0.28, desc="Extracting model files")
+        with zipfile.ZipFile(archive_path) as archive:
+            names = [name.replace("\\", "/") for name in archive.namelist()]
+            destination = ROOT if any(n.startswith("checkpoints_v2/") for n in names) else CHECKPOINTS
+            base = destination.resolve()
+            for member in archive.infolist():
+                target = (destination / member.filename).resolve()
+                if target != base and base not in target.parents:
+                    raise RuntimeError("Unsafe path inside checkpoint archive.")
+            archive.extractall(destination)
+    finally:
+        if archive_path.exists():
+            archive_path.unlink()
+    if not (CHECKPOINTS / "converter" / "config.json").is_file():
+        raise RuntimeError("The downloaded archive did not contain checkpoints_v2/converter/config.json.")
+
+
+def load_models(progress):
+    global converter, melo, torch_module, device
+    if converter is not None and melo is not None:
+        return
+    import torch
+    from melo.api import TTS
+    from openvoice.api import ToneColorConverter
+
+    torch_module = torch
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    ensure_checkpoints(progress)
+    progress(0.34, desc=f"Loading OpenVoice V2 on {device}")
+    converter_dir = CHECKPOINTS / "converter"
+    converter = ToneColorConverter(str(converter_dir / "config.json"), device=device)
+    converter.load_ckpt(str(converter_dir / "checkpoint.pth"))
+    progress(0.56, desc="Loading English MeloTTS base voice from MyShell S3")
+    melo = TTS(language="EN", device=device, use_hf=False)
+
+
+def load_source_embedding(speaker):
+    if speaker not in source_embeddings:
+        filename = speaker.lower().replace("_", "-") + ".pth"
+        path = CHECKPOINTS / "base_speakers" / "ses" / filename
+        if not path.is_file():
+            raise RuntimeError(f"Missing base-speaker embedding: {path}")
+        source_embeddings[speaker] = torch_module.load(
+            str(path), map_location=device
+        ).to(device)
+    return source_embeddings[speaker]
+
+
+def generate_voice(text, reference_audio, speaker, speed, consent, progress=gr.Progress()):
     text = (text or "").strip()
     if not consent:
-        raise gr.Error("Confirm that you own this voice or have the speaker's explicit permission.")
+        raise gr.Error("Confirm you own this voice or have the speaker's explicit permission.")
     if not text:
-        raise gr.Error("Enter English text first.")
+        raise gr.Error("Please enter English text.")
     if len(text) > MAX_CHARS:
-        raise gr.Error(f"Text is too long. Maximum: {MAX_CHARS:,} characters.")
-    if reference_audio is None:
-        raise gr.Error("Upload a clean reference recording of the authorized speaker.")
+        raise gr.Error(f"Maximum script length is {MAX_CHARS:,} characters.")
+    if not reference_audio:
+        raise gr.Error("Please upload a clean reference voice recording.")
+    allowed = {"EN-Default", "EN-US", "EN-BR", "EN_INDIA", "EN-AU"}
+    if speaker not in allowed:
+        raise gr.Error("Choose one of the available English accents.")
+
+    chunks = split_text(text)
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
+    final_path = OUTPUTS / f"voice_clone_{uuid.uuid4().hex[:10]}.wav"
+    writer = None
+    rate = None
 
     try:
-        progress(0.15, desc="Connecting to the voice generation Space")
-        client = Client(VOICE_API, verbose=False)
-        progress(0.35, desc="Sending text and reference voice")
-        result = client.predict(
-            text,
-            reference_audio,
-            "en",
-            api_name="/predict"
+        with lock:
+            progress(0.02, desc="Preparing local voice-cloning models")
+            load_models(progress)
+            speaker_ids = melo.hps.data.spk2id
+            if speaker not in speaker_ids:
+                raise RuntimeError(f"English base accent {speaker} is unavailable.")
+
+            progress(0.62, desc="Analyzing reference voice")
+            from openvoice import se_extractor
+            target_embedding, _ = se_extractor.get_se(
+                reference_audio, converter,
+                target_dir=str(ROOT / "processed"), vad=True
+            )
+            source_embedding = load_source_embedding(speaker)
+
+            with tempfile.TemporaryDirectory(prefix="voice_clone_") as temp:
+                temp_dir = Path(temp)
+                for index, chunk in enumerate(chunks):
+                    progress(0.66 + 0.32 * ((index + 1) / len(chunks)),
+                             desc=f"Generating chunk {index + 1}/{len(chunks)}")
+                    base_file = temp_dir / f"base_{index:04d}.wav"
+                    converted_file = temp_dir / f"converted_{index:04d}.wav"
+                    melo.tts_to_file(
+                        chunk, speaker_ids[speaker], str(base_file),
+                        speed=float(speed), quiet=True
+                    )
+                    converter.convert(
+                        audio_src_path=str(base_file),
+                        src_se=source_embedding,
+                        tgt_se=target_embedding,
+                        output_path=str(converted_file),
+                        message="@MyShell",
+                    )
+                    audio, current_rate = sf.read(converted_file, dtype="float32")
+                    if audio.ndim > 1:
+                        audio = np.mean(audio, axis=1)
+                    if writer is None:
+                        rate = current_rate
+                        writer = sf.SoundFile(
+                            str(final_path), mode="w", samplerate=rate,
+                            channels=1, subtype="PCM_16"
+                        )
+                    elif current_rate != rate:
+                        raise RuntimeError("Inconsistent audio sample rates between chunks.")
+                    writer.write(audio)
+                    if index < len(chunks) - 1:
+                        writer.write(np.zeros(int(rate * 0.18), dtype=np.float32))
+
+        if writer is not None:
+            writer.close()
+            writer = None
+        minutes = sf.info(final_path).duration / 60
+        return str(final_path), (
+            f"Complete: {len(text):,} characters, {len(chunks)} chunks, "
+            f"{minutes:.1f} minutes. Device: {device}."
         )
-
-        # Most Gradio Audio outputs are returned as a filepath. Handle common
-        # tuple/dict output wrappers as well.
-        audio_result = result
-        if isinstance(result, (tuple, list)) and result:
-            audio_result = result[0]
-        if isinstance(audio_result, dict):
-            audio_result = audio_result.get("path") or audio_result.get("url")
-
-        if not audio_result:
-            raise RuntimeError(f"The voice API returned an unexpected result: {result!r}")
-
-        progress(1.0, desc="Voice generation complete")
-        return audio_result, (
-            f"Voice API returned audio for {len(text):,} characters. "
-            "The external Space controls its own text limit, queue and availability."
-        )
-    except Exception as e:
+    except Exception as exc:
+        if writer is not None:
+            writer.close()
         traceback.print_exc()
-        raise gr.Error(
-            "The external voice Space could not complete the request. "
-            f"Check that it is awake and that its /predict API is available. Details: {e}"
-        )
+        if final_path.exists():
+            final_path.unlink()
+        raise gr.Error(f"Voice generation failed. Check setup and first-run downloads. Details: {exc}")
 
 
-def load_music_model():
-    global _music, _music_processor
-    if _music is None:
-        import torch
-        from transformers import AutoProcessor, MusicgenForConditionalGeneration
-        _music_processor = AutoProcessor.from_pretrained(MUSIC_MODEL)
-        _music = MusicgenForConditionalGeneration.from_pretrained(MUSIC_MODEL)
-        if torch.cuda.is_available():
-            _music = _music.to("cuda")
-    return _music_processor, _music
-
-
-def generate_music(prompt, seconds, instrumental_only, progress=gr.Progress()):
-    prompt = (prompt or "").strip()
-    if not prompt:
-        raise gr.Error("Describe the original music you want to create.")
-    if len(prompt) > 500:
-        raise gr.Error("Music prompt must be 500 characters or fewer.")
-    if not instrumental_only:
-        raise gr.Error("This demo is configured for instrumental music only.")
-    if seconds > 60:
-        raise gr.Error("Maximum generation length in this version is 60 seconds.")
-    try:
-        import torch
-        processor, model = load_music_model()
-        progress(0.2, desc="Preparing MusicGen")
-        inputs = processor(text=[prompt], padding=True, return_tensors="pt")
-        device = next(model.parameters()).device
-        inputs = {k: v.to(device) for k, v in inputs.items()}
-        max_new_tokens = int(seconds * 50)
-        with torch.no_grad():
-            audio_values = model.generate(**inputs, max_new_tokens=max_new_tokens)
-        audio = audio_values[0, 0].detach().cpu().numpy()
-        sample_rate = model.config.audio_encoder.sampling_rate
-        out = Path(tempfile.mkdtemp(prefix="music_studio_")) / "original_instrumental.wav"
-        sf.write(out, audio, sample_rate)
-        return str(out), f"Generated an original prompt-based instrumental clip ({len(audio)/sample_rate:.1f}s)."
-    except Exception as e:
-        traceback.print_exc()
-        raise gr.Error(f"Music generation failed: {e}")
-
-
-with gr.Blocks(title="English Voice & Music Studio", theme=gr.themes.Soft()) as demo:
+with gr.Blocks(title="Local English Voice Cloner", theme=gr.themes.Soft()) as demo:
     gr.Markdown(
-        "# 🎙️ English Voice & Music Studio\n"
-        "Generate English speech through a connected public voice API and create original instrumental music."
+        "# Local English Voice Cloner\n"
+        "Clone an authorized English voice on your own computer or GPU server. "
+        "No Hugging Face Space, Client, Inference API, or Hub model download is used."
     )
-    with gr.Tab("English Voice Cloner"):
-        gr.Markdown(
-            "### English voice generation\n"
-            "Paste up to **50,000 characters** and upload a reference recording. "
-            "Voice generation is processed by an external public Hugging Face Space; "
-            "its own limits, queue and uptime apply. A 50,000-character request is not guaranteed."
-        )
-        text_input = gr.Textbox(
-            label="English script", lines=12, max_lines=24,
-            placeholder="Paste your English narration here...", max_length=MAX_CHARS
-        )
-        audio_ref = gr.Audio(label="Voice reference recording (WAV/MP3)", type="filepath")
-        consent = gr.Checkbox(
-            label="I own this voice or have the speaker's explicit, informed permission to clone it."
-        )
-        voice_btn = gr.Button("Generate English voice", variant="primary")
-        voice_output = gr.Audio(label="Generated voice", type="filepath")
-        voice_status = gr.Textbox(label="Status", interactive=False)
-        voice_btn.click(
-            clone_speech,
-            inputs=[text_input, audio_ref, consent],
-            outputs=[voice_output, voice_status]
-        )
-    with gr.Tab("Original Music Generator"):
-        gr.Markdown(
-            "### Prompt-to-music\n"
-            "Create original instrumental background music. Do not request copies of copyrighted songs "
-            "or imitation of named living artists."
-        )
-        music_prompt = gr.Textbox(
-            label="Music description", lines=4,
-            placeholder="Example: warm cinematic piano, gentle strings, hopeful mood, slow tempo, no vocals"
-        )
-        music_seconds = gr.Slider(5, 60, value=20, step=5, label="Duration (seconds)")
-        instrumental = gr.Checkbox(value=True, label="Instrumental only (required)")
-        music_btn = gr.Button("Generate original music", variant="primary")
-        music_output = gr.Audio(label="Generated music", type="filepath")
-        music_status = gr.Textbox(label="Status", interactive=False)
-        music_btn.click(
-            generate_music,
-            inputs=[music_prompt, music_seconds, instrumental],
-            outputs=[music_output, music_status]
-        )
     gr.Markdown(
-        "---\n**Responsible use:** Only clone voices with permission. "
-        "Music generation creates new prompt-based clips, not copies of existing songs. "
-        "The connected voice service is third-party and may be unavailable or rate-limited."
+        "The first run downloads OpenVoice V2 checkpoints and the English base voice "
+        "directly from MyShell S3. Later generations reuse the locally cached files."
+    )
+    script = gr.Textbox(
+        label="English script (up to 50,000 characters)", lines=14, max_lines=24,
+        max_length=MAX_CHARS, placeholder="Paste your English narration here..."
+    )
+    reference = gr.Audio(
+        label="Reference voice recording", type="filepath",
+        sources=["upload", "microphone"]
+    )
+    with gr.Row():
+        speaker = gr.Dropdown(
+            ["EN-Default", "EN-US", "EN-BR", "EN_INDIA", "EN-AU"],
+            value="EN-Default", label="Base English accent"
+        )
+        speed = gr.Slider(0.80, 1.20, value=1.0, step=0.05, label="Speaking speed")
+    consent = gr.Checkbox(
+        label="I own this voice or have the speaker's explicit, informed permission to clone it."
+    )
+    button = gr.Button("Generate cloned English voice", variant="primary")
+    result = gr.Audio(label="Generated narration", type="filepath")
+    status = gr.Textbox(label="Status", interactive=False)
+    button.click(
+        generate_voice,
+        inputs=[script, reference, speaker, speed, consent],
+        outputs=[result, status]
+    )
+    gr.Markdown(
+        "Generated WAV files are saved in generated_audio. The OpenVoice converter "
+        "adds its built-in @MyShell watermark. Only clone voices with permission."
     )
 
 
 if __name__ == "__main__":
-    demo.queue(max_size=4).launch(
-        server_name="0.0.0.0",
-        server_port=int(os.getenv("PORT", "7860"))
+    demo.queue(max_size=1).launch(
+        server_name=os.getenv("APP_HOST", "127.0.0.1"),
+        server_port=int(os.getenv("PORT", "7860")),
+        inbrowser=True,
     )
