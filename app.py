@@ -3,6 +3,9 @@ import os
 # Prevent model code from trying Hugging Face Hub / Transformers downloads.
 # MeloTTS below is explicitly initialized with use_hf=False (MyShell S3).
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("MKL_NUM_THREADS", "4")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 import re
@@ -105,7 +108,14 @@ def load_models(progress):
     from openvoice.api import ToneColorConverter
 
     torch_module = torch
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    device = "cpu"
+    # Intel Iris Xe is an integrated GPU and is not a CUDA device.
+    # Limit CPU threads to leave RAM/CPU headroom for Windows and the UI.
+    torch.set_num_threads(max(1, min(4, (os.cpu_count() or 2) - 1)))
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
     ensure_checkpoints(progress)
     progress(0.34, desc=f"Loading OpenVoice V2 on {device}")
     converter_dir = CHECKPOINTS / "converter"
