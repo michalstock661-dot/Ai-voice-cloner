@@ -48,8 +48,10 @@ It sets HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1, loads MeloTTS with use_hf=F
 
 - Intel Iris Xe is an integrated graphics device, not an NVIDIA CUDA GPU. This build explicitly runs PyTorch on the CPU and does not use Iris Xe for neural-network inference.
 - MeloTTS documents CPU real-time inference, but OpenVoice adds an additional conversion step; on some laptops a full voice clone will be slower than real time.
-- Text is processed in sequential chunks to reduce peak memory use. 50,000 characters is the app's input ceiling, not a guarantee every laptop can comfortably process the full request.
-- Start with 300–500 characters. If Windows becomes low on memory, close other programs and use smaller scripts.
+- 8 GB profile: two PyTorch CPU threads, one BLAS/NumExpr thread, 200-character chunks, inference mode and garbage collection after each output chunk.
+- Text is processed sequentially and streamed into the final WAV. The 50,000-character input ceiling is not a guarantee every laptop can comfortably process the full request.
+- Start with 300–500 characters and a 5–15 second clean reference recording. If Windows becomes low on memory, close browsers and other programs, then use smaller scripts.
+- Keep Windows virtual memory/page file on System managed size. This can reduce out-of-memory failures, but disk paging is much slower than physical RAM.
 - More system RAM helps because integrated graphics share system memory. Your RAM amount and processor model will affect speed.
 - Generated WAV files are saved in generated_audio on your computer. This is a local app, not a public cloud service.
 
