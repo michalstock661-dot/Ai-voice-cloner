@@ -1,78 +1,58 @@
-# Local English Voice Cloner
+# Local English Voice Cloner — Intel Iris Xe / CPU edition
 
-A self-hosted English voice-cloning app. It does not use a Hugging Face Space, Gradio Client, Hugging Face Inference API, Transformers model download, or Hugging Face Hub model files.
+A local Windows-first English voice cloning app for systems without an NVIDIA CUDA GPU, including Intel Iris Xe integrated graphics.
 
-## How it works
-
-- Voice cloning: OpenVoice V2.
-- Base English speech: MeloTTS.
-- OpenVoice checkpoint files: downloaded from MyShell public S3 storage.
-- MeloTTS English config/checkpoint: MeloTTS is initialized with use_hf=False, so it downloads from MyShell's direct S3 mirror.
-- Interface: Gradio on your own computer or server.
-- Text limit: up to 50,000 characters per request, generated in chunks and joined into one WAV file.
-- Base accents: Default, US, British, Indian and Australian. The reference recording supplies the cloned tone colour.
+It uses OpenVoice V2 for tone-colour conversion, MeloTTS for base English speech, CPU-only PyTorch and a local Gradio interface at http://127.0.0.1:7860. It does not use a Hugging Face Space, Gradio Client, Hugging Face Inference API, or Hugging Face Hub model downloads. Model/checkpoint files are downloaded directly from MyShell S3 on first use and cached locally.
 
 OpenVoice V1/V2 and MeloTTS publish MIT licences. Read and retain their upstream licence notices:
 - https://github.com/myshell-ai/OpenVoice
 - https://github.com/myshell-ai/MeloTTS
 
-The OpenVoice converter adds its built-in @MyShell watermark to the generated audio.
+The OpenVoice converter adds its built-in @MyShell watermark to generated audio.
 
-## Run on Windows
+## Windows setup (recommended)
 
-Use 64-bit Python 3.10. Open PowerShell in the repository folder.
+1. Install 64-bit Python 3.10. These dependencies are pinned for this Python version.
+2. Download this GitHub repository to a normal folder on your Desktop, for example Desktop\Ai-voice-cloner.
+3. Double-click INSTALL_CPU_WINDOWS.bat and let setup finish. It creates a private .venv and installs CPU-only PyTorch.
+4. After installation, double-click RUN_VOICE_CLONER.bat.
+5. Open http://127.0.0.1:7860 if the browser does not open automatically.
 
-1. Create and activate a virtual environment:
+## Manual installation
+
+Open CMD or PowerShell in the repository folder:
 
     py -3.10 -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install --upgrade pip
+    .\.venv\Scripts\activate
+    python -m pip install --upgrade pip setuptools wheel
 
-2. Install PyTorch and torchaudio 2.2.2.
+Install PyTorch CPU wheels (the official PyTorch 2.2.2 CPU-only command):
 
-For CPU-only use:
+    python -m pip install torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
 
-    pip install torch==2.2.2 torchaudio==2.2.2
-
-For an NVIDIA GPU, use the matching official PyTorch CUDA wheel command for the 2.2.2 release from:
-https://pytorch.org/get-started/previous-versions/
-
-3. Install the remaining app dependencies:
+Then install the app dependencies and the two source packages without their legacy, conflicting optional pins:
 
     pip install -r requirements.txt
-
-4. Start the app:
-
-    python app.py
-
-The browser opens at http://127.0.0.1:7860. Generated WAV files are saved in the generated_audio folder.
-
-## Run on Linux
-
-Use Python 3.10 and install system packages for audio support. On Ubuntu/Debian, install ffmpeg, libsndfile1, git and build-essential.
-
-    python3.10 -m venv .venv
-    source .venv/bin/activate
-    pip install --upgrade pip
-
-Install PyTorch 2.2.2 and torchaudio 2.2.2 for the chosen CPU/CUDA setup, then run:
-
-    pip install -r requirements.txt
+    pip install --no-deps git+https://github.com/myshell-ai/OpenVoice.git
+    pip install --no-deps git+https://github.com/myshell-ai/MeloTTS.git
+    python -m unidic download
     python app.py
 
 ## First launch
 
-The first generation downloads the OpenVoice V2 checkpoint archive from MyShell public S3 storage and the English MeloTTS checkpoint/config from MyShell's direct S3 mirror. The download is large; keep a stable internet connection and several GB of free disk space. The app stores model files locally in checkpoints_v2 and the MeloTTS cache. Later generations reuse them.
+The first generation downloads OpenVoice V2 checkpoints from MyShell public S3 storage and the English MeloTTS checkpoint/config from MyShell's direct S3 mirror. These downloads are large; keep a stable internet connection and several GB of free disk space. The app caches files locally. Later requests reuse those files.
 
-The app sets HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1, and explicitly initializes MeloTTS with use_hf=False. It does not call a Hugging Face Space or model endpoint.
+It sets HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1 and loads MeloTTS with use_hf=False. It does not request voice generation from Hugging Face. Internet is still needed on first setup for Python packages, model files and the pronunciation dictionary.
 
-## Hardware and limits
+## Intel Iris Xe / CPU limits
 
-- An NVIDIA GPU is recommended for long scripts. CPU mode is supported, but long requests can take much longer.
-- 50,000 characters is an input ceiling, not a guarantee of 55 minutes. Duration depends on the script, punctuation, speed and model output.
-- Long scripts can take a substantial amount of time and require RAM and disk space.
-- This version runs locally. To make it available online without Hugging Face, deploy it to your own GPU VPS/cloud server and configure authentication, quotas and access controls. Do not expose an unauthenticated public server.
+- Intel Iris Xe is an integrated graphics device, not an NVIDIA CUDA GPU. This build explicitly runs PyTorch on the CPU and does not use Iris Xe for neural-network inference.
+- MeloTTS documents CPU real-time inference, but OpenVoice adds an additional conversion step; on some laptops a full voice clone will be slower than real time.
+- Text is processed in sequential chunks to reduce peak memory use. 50,000 characters is the app's input ceiling, not a guarantee every laptop can comfortably process the full request.
+- Start with 300–500 characters. If Windows becomes low on memory, close other programs and use smaller scripts.
+- More system RAM helps because integrated graphics share system memory. Your RAM amount and processor model will affect speed.
+- Generated WAV files are saved in generated_audio on your computer. This is a local app, not a public cloud service.
 
-## Responsible use
+## Voice permissions
 
 Only upload your own reference voice or recordings for which you have explicit, informed permission. Do not impersonate anyone or create deceptive audio.
